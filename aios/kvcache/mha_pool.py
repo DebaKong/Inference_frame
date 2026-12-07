@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import torch
-from .base import BaseKVCache, KVCacheLayout
+from .base import BaseKVCache
 
 
 class MHAKVCache(BaseKVCache):
@@ -17,30 +17,18 @@ class MHAKVCache(BaseKVCache):
             head_dim: int,
             num_pages: int,
             dtype: torch.dtype,
-            kv_layout: KVCacheLayout,
             device: torch.device,
             page_size: int = 1,
     ):
         local_kv_heads = num_kv_heads # no tp for now
         self.page_size = page_size
-        match kv_layout:
-            case KVCacheLayout.PageFirst:
-                kv_buffer = torch.empty(
-                    (2, num_layers, num_pages, local_kv_heads, page_size, head_dim),
-                    device=device,
-                    dtype=dtype,
-                ).permute(0, 2, 1, 3, 4, 5)
-            case KVCacheLayout.LayerFirst:
-                kv_buffer = torch.empty(
-                    (2, num_layers, num_pages, local_kv_heads, page_size, head_dim),
-                    device=device,
-                    dtype=dtype,
-                )
-            case _:
-                raise ValueError(f"Unsupported kv_layout: {kv_layout}")
-
+        
         # we will shape it as (2, num_layers, num_pages, local_kv_heads, page_size, head_dim)
-        self._kv_buffer = kv_buffer
+        self._kv_buffer = torch.empty(
+            (2, num_layers, num_pages, local_kv_heads, page_size, head_dim),
+            device=device,
+            dtype=dtype,
+        )
         self._num_layers = num_layers
         self._k_buffer = self._kv_buffer[0]
         self._v_buffer = self._kv_buffer[1]

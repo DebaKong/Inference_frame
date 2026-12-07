@@ -1,5 +1,5 @@
-from .sample import Sampler
-from ..kvcache import DynamicKVCache
+from .sample import Sampler, BatchSamplingArgs
 from .engine import Engine
+from .graph import CUDAGraphRunner
 
-__all__ = ["Sampler", "DynamicKVCache", "Engine"]
+__all__ = ["Sampler", "BatchSamplingArgs", "CUDAGraphRunner", "Engine"]

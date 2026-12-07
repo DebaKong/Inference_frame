@@ -1,177 +1,160 @@
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass
-from typing import Generator, List
+from typing import List, Tuple, TypeAlias, TYPE_CHECKING
 
 import torch
 
+from ..attention import BaseAttentionBackend
 from ..core import Batch, Req, SamplingParams
-from ..engine.sample import Sampler
 from .cache import CacheManager
+from .common import PendingReq
+from .decode import DecodeManager
+from .prefill import PrefillManager
 from .table import TableManager
-from .common import _ReqState, ScheduledBatch
 
+if TYPE_CHECKING:
+    from ..engine.graph import CUDAGraphRunner
 
-# @dataclass
-# class _ReqState:
-#     """Scheduler-private per-request state."""
-
-#     req: Req
-#     sampler: Sampler
-#     finished: bool = False
-
-
-# @dataclass
-# class ScheduledBatch:
-#     """Scheduler -> Engine execution unit."""
-
-#     batch: Batch
-#     samplers: List[Sampler] # aligned with batch.reqs
-#     state_indices: List[int] # indices into Scheduler._states
+Indice2D: TypeAlias = Tuple[torch.Tensor, torch.Tensor]
 
 
 class Scheduler:
-    """
-    Static batch scheduler: prefill-first, then decode loop.
+    """Continuous-batching scheduler with varlen prefill (lesson 8).
 
-    State machine per req (mini-sglang aligned):
-      - cached_len:  # tokens whose KV has been written to the paged cache
-      - device_len:  cached_len + # tokens in this extend (forward's input)
-      - Pages for the extend range [cached_len, device_len] are allocated at schedule time (before forward), never after.
-      - After forward, complete_one() advances: cached_len = device_len, device_len += 1. The sampled token is written at token_pool[device_len-1].
+    Composes PrefillManager + DecodeManager:
+      - prefill_manager.schedule_next_batch(prefill_budget) is tried first.
+      - decode_manager.schedule_next_batch() runs otherwise over the full running set.
+      - On completion, resources are freed immediately so a new pending request can
+        reuse the slot / pages in the next iteration.
     """
 
     def __init__(
-            self,
-            table_manager: TableManager,
-            cache_manager: CacheManager,
-            eos_token_id: int,
-            device: torch.device,
+        self,
+        table_manager: TableManager,
+        cache_manager: CacheManager,
+        eos_token_id: int,
+        device: torch.device,
+        max_running_reqs: int,
+        attn_backend: BaseAttentionBackend,
+        prefill_token_budget: int | None = None,
+        graph_runner: CUDAGraphRunner | None = None,
     ) -> None:
         self.table_manager = table_manager
         self.cache_manager = cache_manager
         self.eos_token_id = eos_token_id
         self.device = device
-        self._states: List[_ReqState] = []
+        self.max_running = max_running_reqs
+        self.attn_backend = attn_backend
+        self.prefill_token_budget = prefill_token_budget
+        self.graph_runner = graph_runner
 
-    def init_requests(
-            self,
-            all_input_ids: List[torch.Tensor],
-            params_list: List[SamplingParams],
-    ) -> None:
-        """Allocate table slot + prompt pages, write prompt tokens to token_pool."""
-        for uid, (ids, sp) in enumerate(zip(all_input_ids, params_list)):
-            table_idx = self.table_manager.allocate()
-            prompt_len = len(ids)
-
-            pages = self.cache_manager.allocate(prompt_len)
-            self.table_manager.page_table[table_idx, : prompt_len] = pages
-            self.table_manager.token_pool[table_idx, : prompt_len] = ids.to(torch.int32)
-
-            req = Req(
-                input_ids=ids,
-                cached_len=0,
-                output_len=sp.max_tokens,
-                uid=uid,
-                sampling_params=sp,
-                table_idx=table_idx,
-            )
-            self._states.append(_ReqState(req=req, sampler=Sampler(sp)))
-
-    def iter_prefill_batches(self) -> Generator[ScheduledBatch, None, None]:
-        """Group requests by prompt length, yield one prefill ScheduledBatch per group."""
-        by_len: dict[int, list[int]] = defaultdict(list)
-        for idx, state in enumerate(self._states):
-            by_len[len(state.req.input_ids)].append(idx)
-
-        for prompt_len, indices in by_len.items():
-            reqs = [self._states[i].req for i in indices]
-            samplers = [self._states[i].sampler for i in indices]
-            B = len(reqs)
-
-            input_ids = torch.stack([r.input_ids for r in reqs]).to(self.device).long()
-            positions = torch.arange(prompt_len, device=self.device).unsqueeze(0).expand(B, -1)
-            # Prompt pages were allocated in init_requests.
-            out_loc = torch.stack([self.table_manager.page_table[r.table_idx, : prompt_len] for r in reqs])
-
-            batch = Batch(
-                reqs=reqs,
-                phase="prefill",
-                input_ids=input_ids,
-                positions=positions,
-                out_loc=out_loc,
-                page_table=self.table_manager.page_table,
-            )
-            yield ScheduledBatch(batch=batch, samplers=samplers, state_indices=indices)
-
-    def schedule_decode_batch(self) -> ScheduledBatch | None:
-        """Build a decode batch of all active reqs, allocating one page per req."""
-        active = [(i, s) for i, s in enumerate(self._states) if not s.finished]
-        if not active:
-            return None
-
-        indices = [i for i, _ in active]
-        reqs = [s.req for _, s in active]
-        samplers = [s.sampler for _, s in active]
-        B = len(reqs)
-
-        table_idxs = torch.tensor([r.table_idx for r in reqs], device=self.device, dtype=torch.long)
-        positions_id = torch.tensor([r.cached_len for r in reqs], device=self.device, dtype=torch.long)
-
-        # Allocate one page per req (this step's KV write slot, at position cached_len).
-        new_pages = self.cache_manager.allocate(B)
-        self.table_manager.page_table[table_idxs, positions_id] = new_pages
-
-        # Input token = token_pool[cached_len] (written by previous step).
-        input_ids = self.table_manager.token_pool[table_idxs, positions_id].long().unsqueeze(1)
-        positions = positions_id.unsqueeze(1) # (B, 1)
-        out_loc = new_pages.unsqueeze(1) # (B, 1)
-
-        batch = Batch(
-            reqs=reqs,
-            phase="decode",
-            input_ids=input_ids,
-            positions=positions,
-            out_loc=out_loc,
-            page_table=self.table_manager.page_table,
+        self.decode_manager = DecodeManager(page_size=1)
+        self.prefill_manager = PrefillManager(
+            cache_manager=cache_manager,
+            table_manager=table_manager,
+            decode_manager=self.decode_manager,
         )
-        return ScheduledBatch(batch=batch, samplers=samplers, state_indices=indices)
+        self.finished: List[Req] = []
+        self._next_uid = 0
 
-    def process_batch_output(self, scheduled: ScheduledBatch, next_tokens: torch.Tensor) -> None:
-        """Advance state, write sampled token to token_pool, check termination."""
-        next_tokens = next_tokens.view(-1)
+    # ------------------------------------------------------------- admission
+    def add_request(self, input_ids: torch.Tensor, sampling_params: SamplingParams) -> int:
+        uid = self._next_uid
+        self._next_uid += 1
+        self.prefill_manager.add_one_req(
+            PendingReq(uid=uid, input_ids=input_ids, sampling_params=sampling_params)
+        )
+        return uid
 
-        for i, state_idx in enumerate(scheduled.state_indices):
-            state = self._states[state_idx]
-            req = state.req
-            tok = next_tokens[i].item()
+    # ------------------------------------------------------------ scheduling
+    def schedule_next_batch(self) -> Batch | None:
+        batch = (
+            self.prefill_manager.schedule_next_batch(self.max_running, self.prefill_token_budget)
+            or self.decode_manager.schedule_next_batch()
+        )
+        return self._prepare_batch(batch) if batch else None
 
-            req.complete_one()
-            self.table_manager.token_pool[req.table_idx, req.device_len - 1] = tok
+    def _prepare_batch(self, batch: Batch) -> Batch:
+        with torch.cuda.nvtx.range("prepare_batch"):
+            if self.graph_runner is not None:
+                self.graph_runner.pad_batch(batch)
+            else:
+                batch.padded_reqs = batch.reqs
+            self.cache_manager.allocate_paged(batch.reqs, self.table_manager.page_table)
+            batch.positions = _make_positions(batch, self.device)
+            input_mapping = _make_input_tuple(batch, self.device)
+            batch.input_ids = self.table_manager.token_pool[input_mapping].long()
+            batch.out_loc = self.table_manager.page_table[input_mapping]
+            batch.page_table = self.table_manager.page_table
+            self.attn_backend.prepare_metadata(batch)
+            return batch
 
-            hit_eos = (not req.sampling_params.ignore_eos) and (tok == self.eos_token_id)
-            if hit_eos or not req.can_decode():
-                state.finished = True
+    # -------------------------------------------------------- post-processing
+    def process_batch_output(self, batch: Batch, next_tokens: torch.Tensor) -> None:
+        tokens = next_tokens.view(-1).tolist()
 
+        for req, tok in zip(batch.reqs, tokens):
+            finished = self._advance(req, tok)
+            if finished:
+                if batch.is_decode:
+                    self.decode_manager.remove_req(req)
+                self._free_req_resources(req)
+                self.finished.append(req)
+
+        if batch.is_prefill:
+            unfinished_reqs = [req for req in batch.reqs if req not in self.finished]
+            self.decode_manager.filter_reqs(unfinished_reqs)
+
+    def _advance(self, req: Req, tok: int) -> bool:
+        req.complete_one()
+        self.table_manager.token_pool[req.table_idx, req.device_len - 1] = tok
+        req.generated.append(tok)
+
+        hit_eos = (not req.sampling_params.ignore_eos) and (tok == self.eos_token_id)
+        return hit_eos or not req.can_decode()
+
+    def _free_req_resources(self, req: Req) -> None:
+        used_pages = self.table_manager.page_table[req.table_idx, : req.cached_len]
+        self.table_manager.free(req.table_idx)
+        self.cache_manager._free(used_pages)
+
+    # -------------------------------------------------------------- inspection
     @property
-    def has_active_reqs(self) -> bool:
-        return any(not s.finished for s in self._states)
+    def has_work(self) -> bool:
+        return self.prefill_manager.runnable or self.decode_manager.runnable
 
-    def finalize_results(self, tokenizer) -> list[dict]:
-        """Extract output tokens, free resources, return results sorted by uid."""
-        results: list[dict] = []
-        for state in self._states:
-            req = state.req
-            prompt_len = len(req.input_ids)
-            gen_ids = self.table_manager.token_pool[req.table_idx, prompt_len : req.device_len].cpu().tolist()
-            text = tokenizer.decode(gen_ids, skip_special_tokens=True)
-            results.append({"text": text, "token_ids": gen_ids})
+    def collect_results(self, tokenizer) -> list[dict]:
+        results = [
+            {
+                "uid": req.uid,
+                "token_ids": req.generated,
+                "text": tokenizer.decode(req.generated, skip_special_tokens=True),
+            }
+            for req in self.finished
+        ]
+        results.sort(key=lambda r: r["uid"])
+        return results
 
-            # Only [0 : cached_len] pages were actually allocated/written.
-            used_pages = self.table_manager.page_table[req.table_idx, : req.cached_len]
-            self.cache_manager._free(used_pages)
-            self.table_manager.free(req.table_idx)
 
-        return [r for _, r in sorted(zip(self._states, results), key=lambda x: x[0].req.uid)]
-    
+def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
+    needed_size = sum(req.extend_len for req in batch.padded_reqs)
+    indices_host = torch.empty(needed_size, dtype=torch.int32, pin_memory=True)
+    offset = 0
+    for req in batch.padded_reqs:
+        length = req.extend_len
+        torch.arange(
+            req.cached_len, req.device_len, dtype=torch.int32,
+            out=indices_host[offset : offset + length],
+        )
+        offset += length
+    return indices_host.to(device, non_blocking=True)
+
+
+def _make_input_tuple(batch: Batch, device: torch.device) -> Indice2D:
+    mapping_host = torch.empty(len(batch.positions), dtype=torch.int64, pin_memory=True)
+    offset = 0
+    for req in batch.padded_reqs:
+        length = req.extend_len
+        mapping_host[offset : offset + length].fill_(req.table_idx)
+        offset += length
+    return mapping_host.to(device, non_blocking=True), batch.positions.to(torch.int64)
